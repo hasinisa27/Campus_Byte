@@ -25,12 +25,13 @@ app.set('trust proxy', 1);
 initSocket(server);
 
 // Enable CORS for configured frontend origins
-
 app.use(cors({
   origin: [
-    "https://campus-byte.vercel.app"
+    "https://campus-byte-liart.vercel.app"
   ],
-  credentials: true
+  credentials: true,
+  methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+  allowedHeaders: ["Content-Type", "Authorization"]
 }));
 
 // Parse JSON and URL-encoded bodies
