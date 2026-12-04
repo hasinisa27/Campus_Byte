@@ -26,7 +26,8 @@ async function apiRequest(endpoint, method = 'GET', body = null) {
   }
 
   const response = await fetch(`${API_BASE_URL}${endpoint}`, options);
-  const data = await response.json();
+  const text = await response.text();
+  const data = text ? JSON.parse(text) : {};
 
   if (!response.ok) {
     const err = new Error(data.message || 'An error occurred while processing the request.');
