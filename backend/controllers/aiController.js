@@ -1,6 +1,12 @@
+const crypto = require('crypto');
+const fs = require('fs');
+const { GoogleAuth, JWT } = require('google-auth-library');
 const { pool } = require('../config/db');
 
 const TIME_ZONE = 'Asia/Kolkata';
+const AI_REQUEST_TIMEOUT_MS =
+  Number(process.env.AI_TIMEOUT_MS) > 0 ? Number(process.env.AI_TIMEOUT_MS) : 20000;
+
 const DEFAULT_GEMINI_MODEL = 'gemini-3.5-flash-lite';
 const FALLBACK_GEMINI_MODELS = [
   'gemini-3.5-flash-lite',
@@ -9,19 +15,341 @@ const FALLBACK_GEMINI_MODELS = [
   'gemini-3.1-flash-lite'
 ];
 
+const DEFAULT_VERTEX_LOCATION = 'us-central1';
+const DEFAULT_VERTEX_MODEL = 'gemini-2.5-flash';
+const FALLBACK_VERTEX_MODELS = ['gemini-2.5-flash', 'gemini-2.5-flash-lite'];
+const VERTEX_SCOPE = 'https://www.googleapis.com/auth/cloud-platform';
+
+let cachedVertexAuth = { fingerprint: '', client: null };
+
+function sanitizeLogText(text) {
+  return String(text || '')
+    .replace(/AIza[0-9A-Za-z_-]{20,}/g, '[REDACTED_API_KEY]')
+    .replace(/Bearer\s+[0-9A-Za-z._-]+/gi, 'Bearer [REDACTED_TOKEN]')
+    .replace(/-----BEGIN [^-]+-----[\s\S]*?-----END [^-]+-----/g, '[REDACTED_PRIVATE_KEY]');
+}
+
+function looksLikePlaceholderValue(value) {
+  const trimmed = String(value || '').trim();
+  return !trimmed || /your_|placeholder|example|dummy|replace_with|paste_/i.test(trimmed);
+}
+
+function parseServiceAccountJson(rawValue) {
+  const trimmed = String(rawValue || '').trim();
+  if (!trimmed) {
+    return { credentials: null, error: null };
+  }
+  if (looksLikePlaceholderValue(trimmed)) {
+    return { credentials: null, error: 'GOOGLE_SERVICE_ACCOUNT_JSON contains a placeholder value.' };
+  }
+
+  let jsonText = trimmed;
+  if (!jsonText.startsWith('{')) {
+    try {
+      const decoded = Buffer.from(trimmed, 'base64').toString('utf8').trim();
+      if (decoded.startsWith('{')) {
+        jsonText = decoded;
+      }
+    } catch {
+      // Fall through to JSON validation error below
+    }
+  }
+
+  let parsed;
+  try {
+    parsed = JSON.parse(jsonText);
+  } catch {
+    return { credentials: null, error: 'GOOGLE_SERVICE_ACCOUNT_JSON is not valid JSON or base64 JSON.' };
+  }
+
+  const valid =
+    parsed &&
+    typeof parsed === 'object' &&
+    typeof parsed.client_email === 'string' &&
+    parsed.client_email.includes('@') &&
+    typeof parsed.private_key === 'string' &&
+    parsed.private_key.includes('BEGIN');
+
+  if (!valid) {
+    return {
+      credentials: null,
+      error: 'GOOGLE_SERVICE_ACCOUNT_JSON must include client_email and private_key fields.'
+    };
+  }
+
+  return { credentials: parsed, error: null };
+}
+
+function getVertexConfig() {
+  const rawJson = (process.env.GOOGLE_SERVICE_ACCOUNT_JSON || '').trim();
+  const keyFileEnv = (process.env.GOOGLE_APPLICATION_CREDENTIALS || '').trim();
+  const envProjectId = (process.env.VERTEX_PROJECT_ID || process.env.GOOGLE_CLOUD_PROJECT || '').trim();
+  const location =
+    (process.env.VERTEX_LOCATION || process.env.GOOGLE_CLOUD_LOCATION || DEFAULT_VERTEX_LOCATION).trim() ||
+    DEFAULT_VERTEX_LOCATION;
+  const model = (process.env.VERTEX_MODEL || DEFAULT_VERTEX_MODEL).trim() || DEFAULT_VERTEX_MODEL;
+
+  let credentials = null;
+  let keyFile = '';
+  let configError = null;
+  let projectId = looksLikePlaceholderValue(envProjectId) ? '' : envProjectId;
+
+  if (rawJson) {
+    const parsed = parseServiceAccountJson(rawJson);
+    if (parsed.error) {
+      configError = parsed.error;
+    } else {
+      credentials = parsed.credentials;
+      if (!projectId && credentials.project_id && !looksLikePlaceholderValue(credentials.project_id)) {
+        projectId = String(credentials.project_id).trim();
+      }
+    }
+  } else if (keyFileEnv && !looksLikePlaceholderValue(keyFileEnv)) {
+    if (!fs.existsSync(keyFileEnv)) {
+      configError = 'GOOGLE_APPLICATION_CREDENTIALS file path does not exist on the server.';
+    } else {
+      keyFile = keyFileEnv;
+      if (!projectId) {
+        try {
+          const fileObj = JSON.parse(fs.readFileSync(keyFileEnv, 'utf8'));
+          if (fileObj?.project_id && !looksLikePlaceholderValue(fileObj.project_id)) {
+            projectId = String(fileObj.project_id).trim();
+          }
+        } catch {
+          configError = 'GOOGLE_APPLICATION_CREDENTIALS file is not valid JSON.';
+        }
+      }
+    }
+  }
+
+  const hasCredentialSource = Boolean(credentials || keyFile);
+  if (hasCredentialSource && !projectId && !configError) {
+    configError = 'VERTEX_PROJECT_ID (or project_id in the service account JSON) is missing.';
+  } else if (!hasCredentialSource && projectId && !configError) {
+    configError =
+      'VERTEX_PROJECT_ID is set, but GOOGLE_SERVICE_ACCOUNT_JSON or GOOGLE_APPLICATION_CREDENTIALS is missing.';
+  }
+
+  return {
+    configured: Boolean(hasCredentialSource && projectId && !configError),
+    projectId,
+    location,
+    model,
+    credentials,
+    keyFile,
+    configError
+  };
+}
+
 function getGeminiConfig() {
   const apiKey = (process.env.GEMINI_API_KEY || '').trim();
   const model = (process.env.GEMINI_MODEL || DEFAULT_GEMINI_MODEL).trim() || DEFAULT_GEMINI_MODEL;
 
-  const looksLikePlaceholder =
-    !apiKey ||
-    /your_|placeholder|example|dummy|replace_with|paste_/i.test(apiKey) ||
-    apiKey.length < 15;
+  const looksLikePlaceholder = looksLikePlaceholderValue(apiKey) || apiKey.length < 15;
 
   return {
     configured: !looksLikePlaceholder,
     apiKey: looksLikePlaceholder ? '' : apiKey,
     model
+  };
+}
+
+function getAiConfig() {
+  const rawMode = (process.env.AI_PROVIDER || 'auto').trim().toLowerCase();
+  const mode = ['auto', 'vertex', 'gemini'].includes(rawMode) ? rawMode : 'auto';
+  const vertex = getVertexConfig();
+  const gemini = getGeminiConfig();
+
+  const providersToTry = [];
+  if (mode === 'vertex') {
+    if (vertex.configured) providersToTry.push('vertex');
+  } else if (mode === 'gemini') {
+    if (gemini.configured) providersToTry.push('gemini');
+  } else {
+    if (vertex.configured) providersToTry.push('vertex');
+    if (gemini.configured) providersToTry.push('gemini');
+  }
+
+  return {
+    mode,
+    configured: providersToTry.length > 0,
+    providersToTry,
+    vertex,
+    gemini
+  };
+}
+
+function buildVertexEndpoint(projectId, location, modelName) {
+  const safeProject = encodeURIComponent(projectId);
+  const safeLocation = encodeURIComponent(location);
+  const safeModel = encodeURIComponent(modelName);
+  const host =
+    location === 'global'
+      ? 'aiplatform.googleapis.com'
+      : `${safeLocation}-aiplatform.googleapis.com`;
+  return `https://${host}/v1/projects/${safeProject}/locations/${safeLocation}/publishers/google/models/${safeModel}:generateContent`;
+}
+
+async function getVertexAccessToken(vertexCfg) {
+  const fingerprint = crypto
+    .createHash('sha256')
+    .update(
+      JSON.stringify({
+        projectId: vertexCfg.projectId,
+        keyFile: vertexCfg.keyFile || '',
+        clientEmail: vertexCfg.credentials?.client_email || '',
+        privateKeyHash: vertexCfg.credentials?.private_key
+          ? crypto.createHash('sha256').update(vertexCfg.credentials.private_key).digest('hex')
+          : ''
+      })
+    )
+    .digest('hex');
+
+  if (!cachedVertexAuth.client || cachedVertexAuth.fingerprint !== fingerprint) {
+    let client;
+    if (vertexCfg.credentials) {
+      client = new JWT({
+        email: vertexCfg.credentials.client_email,
+        key: vertexCfg.credentials.private_key,
+        scopes: [VERTEX_SCOPE]
+      });
+    } else {
+      const auth = new GoogleAuth({
+        keyFile: vertexCfg.keyFile,
+        scopes: [VERTEX_SCOPE]
+      });
+      client = auth;
+    }
+    cachedVertexAuth = {
+      fingerprint,
+      client
+    };
+  }
+
+  try {
+    const tokenResult = await cachedVertexAuth.client.getAccessToken();
+    const token = typeof tokenResult === 'string' ? tokenResult : tokenResult?.token;
+    if (!token) {
+      const err = new Error('Failed to obtain Google Cloud OAuth access token for Vertex AI.');
+      err.isAuthError = true;
+      throw err;
+    }
+    return token;
+  } catch (err) {
+    err.isAuthError = true;
+    throw err;
+  }
+}
+
+function classifyProviderError(provider, status, responseData, modelName, rawError = null) {
+  if (rawError) {
+    if (rawError.name === 'AbortError') {
+      return {
+        httpStatus: 504,
+        errorCode: 'TIMEOUT',
+        message: 'The AI assistant timed out waiting for a response. Please try again.'
+      };
+    }
+    const errMsg = sanitizeLogText(rawError.message || '');
+    if (
+      provider === 'vertex' &&
+      (rawError.isAuthError ||
+        /invalid_grant|private key|pem|credential|token|oauth|unauthorized|unauthenticated/i.test(errMsg))
+    ) {
+      return {
+        httpStatus: 502,
+        errorCode: 'INVALID_CREDENTIALS',
+        message:
+          'Google Vertex AI service account authentication failed. Verify GOOGLE_SERVICE_ACCOUNT_JSON, system clock, and Vertex AI IAM permissions.'
+      };
+    }
+    return {
+      httpStatus: 502,
+      errorCode: 'NETWORK_ERROR',
+      message: 'Could not reach the AI provider network endpoint right now. Please try again shortly.'
+    };
+  }
+
+  const errorStatus = String(responseData?.error?.status || '').toUpperCase();
+  const errorMessage = sanitizeLogText(responseData?.error?.message || '');
+  const lowerMsg = errorMessage.toLowerCase();
+
+  if (
+    errorStatus === 'FAILED_PRECONDITION' ||
+    lowerMsg.includes('location is not supported') ||
+    lowerMsg.includes('user location')
+  ) {
+    return {
+      httpStatus: 503,
+      errorCode: 'UNSUPPORTED_LOCATION',
+      message:
+        provider === 'gemini'
+          ? 'Google Gemini Developer API rejected this server location (FAILED_PRECONDITION: User location is not supported for the API use). Configure Google Vertex AI (VERTEX_PROJECT_ID and GOOGLE_SERVICE_ACCOUNT_JSON) for cloud hosting.'
+          : 'The configured Vertex AI region or project precondition rejected this request. Verify VERTEX_LOCATION (for example us-central1), billing, and Vertex AI API enablement.'
+    };
+  }
+
+  if (
+    status === 404 ||
+    (status === 400 &&
+      lowerMsg.includes('model') &&
+      (lowerMsg.includes('not found') || lowerMsg.includes('not supported') || lowerMsg.includes('deprecated')))
+  ) {
+    return {
+      httpStatus: 502,
+      errorCode: 'UNSUPPORTED_MODEL',
+      message:
+        provider === 'vertex'
+          ? `Configured Vertex AI model "${modelName}" is unavailable or unsupported in this region. Verify VERTEX_MODEL (for example gemini-2.5-flash) and VERTEX_LOCATION.`
+          : `Configured Gemini model "${modelName}" is unavailable or unsupported. Verify GEMINI_MODEL (for example gemini-3.5-flash-lite).`
+    };
+  }
+
+  if (
+    status === 401 ||
+    status === 403 ||
+    errorStatus === 'UNAUTHENTICATED' ||
+    errorStatus === 'PERMISSION_DENIED' ||
+    lowerMsg.includes('api key') ||
+    lowerMsg.includes('permission')
+  ) {
+    return {
+      httpStatus: 502,
+      errorCode: 'INVALID_CREDENTIALS',
+      message:
+        provider === 'vertex'
+          ? 'Google Vertex AI rejected the service account credentials or IAM permissions. Enable the Vertex AI API and grant the Vertex AI User role.'
+          : 'Google Gemini API rejected GEMINI_API_KEY credentials or permissions. Verify GEMINI_API_KEY in backend environment variables.'
+    };
+  }
+
+  if (status === 429 || errorStatus === 'RESOURCE_EXHAUSTED') {
+    return {
+      httpStatus: 429,
+      errorCode: 'QUOTA_EXCEEDED',
+      message: 'The AI provider quota or rate limit was exceeded. Please wait a few seconds and try again.'
+    };
+  }
+
+  if (
+    status === 500 ||
+    status === 502 ||
+    status === 503 ||
+    status === 504 ||
+    errorStatus === 'UNAVAILABLE' ||
+    errorStatus === 'INTERNAL'
+  ) {
+    return {
+      httpStatus: 503,
+      errorCode: 'PROVIDER_UNAVAILABLE',
+      message: 'The AI service is temporarily unavailable or experiencing high demand. Please retry in a few seconds.'
+    };
+  }
+
+  return {
+    httpStatus: 502,
+    errorCode: 'PROVIDER_BAD_REQUEST',
+    message: 'The AI provider rejected the request configuration. Please verify backend AI provider and model settings.'
   };
 }
 
@@ -181,18 +509,138 @@ function parseGeminiJson(rawText) {
   }
 }
 
-// GET /api/ai/status - safe configuration check (never exposes keys)
+async function callGenerativeProvider(provider, cfg, systemPromptText, contents) {
+  const isVertex = provider === 'vertex';
+  const providerLabel = isVertex ? 'Google Vertex AI' : 'Google Gemini';
+  const candidateModels = isVertex
+    ? [cfg.vertex.model, ...FALLBACK_VERTEX_MODELS.filter((m) => m !== cfg.vertex.model)]
+    : [cfg.gemini.model, ...FALLBACK_GEMINI_MODELS.filter((m) => m !== cfg.gemini.model)];
+
+  const requestBody = JSON.stringify({
+    systemInstruction: {
+      parts: [{ text: systemPromptText }]
+    },
+    contents,
+    generationConfig: {
+      temperature: 0.2,
+      maxOutputTokens: 1024,
+      responseMimeType: 'application/json'
+    }
+  });
+
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), AI_REQUEST_TIMEOUT_MS);
+  let lastModel = candidateModels[0];
+
+  try {
+    let headers;
+    if (isVertex) {
+      const accessToken = await getVertexAccessToken(cfg.vertex);
+      headers = {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${accessToken}`
+      };
+    } else {
+      headers = {
+        'Content-Type': 'application/json',
+        'x-goog-api-key': cfg.gemini.apiKey
+      };
+    }
+
+    let apiResponse;
+    let responseData = null;
+
+    for (let i = 0; i < candidateModels.length; i += 1) {
+      const modelName = candidateModels[i];
+      lastModel = modelName;
+      const endpoint = isVertex
+        ? buildVertexEndpoint(cfg.vertex.projectId, cfg.vertex.location, modelName)
+        : `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(modelName)}:generateContent`;
+
+      apiResponse = await fetch(endpoint, {
+        method: 'POST',
+        headers,
+        body: requestBody,
+        signal: controller.signal
+      });
+
+      responseData = await apiResponse.json().catch(() => null);
+      if (apiResponse.ok) {
+        return {
+          ok: true,
+          provider,
+          providerLabel,
+          model: modelName,
+          responseData
+        };
+      }
+
+      if (![404, 500, 503].includes(apiResponse.status) || i === candidateModels.length - 1) {
+        const failure = classifyProviderError(provider, apiResponse.status, responseData, modelName);
+        console.error('AI provider diagnostic:', {
+          provider: providerLabel,
+          model: modelName,
+          status: apiResponse.status,
+          errorStatus: responseData?.error?.status || null,
+          errorCode: failure.errorCode,
+          errorMessage: sanitizeLogText(responseData?.error?.message || '')
+        });
+        return { ok: false, provider, failure };
+      }
+    }
+
+    return {
+      ok: false,
+      provider,
+      failure: classifyProviderError(provider, 502, null, lastModel)
+    };
+  } catch (err) {
+    const failure = classifyProviderError(provider, 0, null, lastModel, err);
+    console.error('AI provider exception:', {
+      provider: providerLabel,
+      model: lastModel,
+      errorCode: failure.errorCode,
+      errorName: err?.name || 'Error',
+      message: sanitizeLogText(err?.message || '')
+    });
+    return { ok: false, provider, failure };
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+// GET /api/ai/status - safe configuration check (never exposes keys or service account secrets)
 exports.getAiStatus = async (req, res) => {
-  const cfg = getGeminiConfig();
+  const cfg = getAiConfig();
+  const primary = cfg.providersToTry[0] || null;
+  const activeProviderLabel =
+    primary === 'vertex' ? 'Google Vertex AI' : primary === 'gemini' ? 'Google Gemini' : 'Not configured';
+  const activeModel =
+    primary === 'vertex' ? cfg.vertex.model : primary === 'gemini' ? cfg.gemini.model : null;
+
+  let message;
+  if (cfg.configured) {
+    message = `AI Canteen Assistant is configured with ${activeProviderLabel} and ready.`;
+  } else if (cfg.vertex.configError) {
+    message = `Vertex AI configuration error: ${cfg.vertex.configError}`;
+  } else {
+    message =
+      'AI Canteen Assistant is not configured yet. Configure Vertex AI (VERTEX_PROJECT_ID + GOOGLE_SERVICE_ACCOUNT_JSON) for cloud hosting or GEMINI_API_KEY in backend/.env.';
+  }
+
   return res.status(200).json({
     success: true,
     configured: cfg.configured,
-    provider: 'Google Gemini',
-    model: cfg.model,
-    requiredEnvVar: 'GEMINI_API_KEY',
-    message: cfg.configured
-      ? 'AI Canteen Assistant is configured and ready.'
-      : 'AI Canteen Assistant is not configured yet. Set GEMINI_API_KEY in backend/.env and restart the backend server.'
+    mode: cfg.mode,
+    provider: activeProviderLabel,
+    model: activeModel,
+    location: primary === 'vertex' ? cfg.vertex.location : undefined,
+    providersConfigured: {
+      vertex: cfg.vertex.configured,
+      gemini: cfg.gemini.configured
+    },
+    requiredEnvVar: 'VERTEX_PROJECT_ID, GOOGLE_SERVICE_ACCOUNT_JSON (or GEMINI_API_KEY)',
+    message
   });
 };
 
@@ -213,15 +661,16 @@ exports.chatWithAssistant = async (req, res) => {
       });
     }
 
-    const cfg = getGeminiConfig();
+    const cfg = getAiConfig();
     if (!cfg.configured) {
       return res.status(503).json({
         success: false,
         configured: false,
-        provider: 'Google Gemini',
-        requiredEnvVar: 'GEMINI_API_KEY',
-        message:
-          'AI Canteen Assistant is currently unavailable because GEMINI_API_KEY is not configured on the backend. Add GEMINI_API_KEY to backend/.env and restart the server.'
+        provider: 'Not configured',
+        requiredEnvVar: 'VERTEX_PROJECT_ID, GOOGLE_SERVICE_ACCOUNT_JSON (or GEMINI_API_KEY)',
+        message: cfg.vertex.configError
+          ? `AI Canteen Assistant configuration is incomplete: ${cfg.vertex.configError}`
+          : 'AI Canteen Assistant is unavailable because neither Google Vertex AI (VERTEX_PROJECT_ID + GOOGLE_SERVICE_ACCOUNT_JSON) nor GEMINI_API_KEY is configured on the backend.'
       });
     }
 
@@ -260,98 +709,35 @@ exports.chatWithAssistant = async (req, res) => {
       parts: [{ text: rawMessage }]
     });
 
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 20000);
+    const systemPromptText = buildSystemPrompt(context);
+    const failures = [];
+    let successResult = null;
 
-    const candidateModels = [
-      cfg.model,
-      ...FALLBACK_GEMINI_MODELS.filter((m) => m !== cfg.model)
-    ];
-
-    let apiResponse;
-    let responseData = null;
-    try {
-      for (let i = 0; i < candidateModels.length; i += 1) {
-        const modelName = candidateModels[i];
-        const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(modelName)}:generateContent`;
-        apiResponse = await fetch(endpoint, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'x-goog-api-key': cfg.apiKey
-          },
-          body: JSON.stringify({
-            systemInstruction: {
-              parts: [{ text: buildSystemPrompt(context) }]
-            },
-            contents,
-            generationConfig: {
-              temperature: 0.2,
-              maxOutputTokens: 1024,
-              responseMimeType: 'application/json'
-            }
-          }),
-          signal: controller.signal
-        });
-
-        responseData = await apiResponse.json().catch(() => null);
-        // Retry next fallback model on 404 (unavailable/deprecated) or transient 500/503 high-demand spikes
-        if (![404, 500, 503].includes(apiResponse.status) || i === candidateModels.length - 1) {
-          break;
-        }
+    for (const provider of cfg.providersToTry) {
+      const attempt = await callGenerativeProvider(provider, cfg, systemPromptText, contents);
+      if (attempt.ok) {
+        successResult = attempt;
+        break;
       }
-    } finally {
-      clearTimeout(timeout);
+      failures.push(attempt.failure);
     }
 
-    
-if (!apiResponse.ok) {
-  const status = apiResponse.status;
-
-  console.error('Gemini API diagnostic:', {
-    status,
-    error: responseData?.error?.message,
-    errorStatus: responseData?.error?.status
-  });
-
-  if (status === 400 || status === 401 || status === 403) {
-    return res.status(502).json({
-      success: false,
-      configured: true,
-      message: 'The AI provider rejected the request credentials or configuration. Please verify GEMINI_API_KEY and GEMINI_MODEL in backend/.env.'
-    });
-  }
-
-      if (status === 404) {
-        return res.status(502).json({
-          success: false,
-          configured: true,
-          message: responseData?.error?.message || 'The configured Gemini model is unavailable. Set GEMINI_MODEL=gemini-3.5-flash-lite in backend/.env.'
-        });
-      }
-      if (status === 503) {
-        return res.status(503).json({
-          success: false,
-          configured: true,
-          message: 'The Gemini AI service is temporarily experiencing high demand. Please retry in a few seconds.'
-        });
-      }
-      if (status === 429) {
-        return res.status(429).json({
-          success: false,
-          configured: true,
-          message: 'The AI assistant is temporarily rate-limited. Please wait a few seconds and try again.'
-        });
-      }
-      return res.status(502).json({
+    if (!successResult) {
+      const primaryFailure = failures[0] || {
+        httpStatus: 502,
+        errorCode: 'PROVIDER_ERROR',
+        message: 'Could not reach the AI provider right now. Please try again shortly.'
+      };
+      return res.status(primaryFailure.httpStatus).json({
         success: false,
         configured: true,
-        message: 'Could not reach the AI provider right now. Please try again shortly.'
+        errorCode: primaryFailure.errorCode,
+        message: primaryFailure.message
       });
     }
 
     const candidateText =
-      responseData?.candidates?.[0]?.content?.parts
+      successResult.responseData?.candidates?.[0]?.content?.parts
         ?.map((p) => p?.text || '')
         .join('')
         .trim() || '';
@@ -397,6 +783,8 @@ if (!apiResponse.ok) {
     return res.status(200).json({
       success: true,
       configured: true,
+      provider: successResult.providerLabel,
+      model: successResult.model,
       reply,
       recommendedItems,
       recommendedCanteens,
@@ -406,13 +794,27 @@ if (!apiResponse.ok) {
     if (err?.name === 'AbortError') {
       return res.status(504).json({
         success: false,
+        errorCode: 'TIMEOUT',
         message: 'The AI assistant timed out waiting for a response. Please try again.'
       });
     }
-    console.error('AI Assistant error:', err);
+    console.error('AI Assistant error:', sanitizeLogText(err?.message || err));
     return res.status(500).json({
       success: false,
       message: 'Failed to process your request in the AI Canteen Assistant.'
     });
+  }
+};
+
+exports._helpers = {
+  getAiConfig,
+  getVertexConfig,
+  getGeminiConfig,
+  classifyProviderError,
+  sanitizeLogText,
+  buildVertexEndpoint,
+  parseServiceAccountJson,
+  resetVertexAuthCache: () => {
+    cachedVertexAuth = { fingerprint: '', client: null };
   }
 };
