@@ -87,9 +87,7 @@ export const api = {
   // Phase 4: Reports (Scoped to admin's assigned canteen)
   getAdminReports: () => apiRequest('/canteens/admin/reports', 'GET'),
 
-  // AI Canteen Assistant
-  getAiStatus: () => apiRequest('/ai/status', 'GET'),
-  askAiAssistant: (message, history = []) => apiRequest('/ai/chat', 'POST', { message, history }),
+  
 
   // Health
   checkHealth: () => apiRequest('/health', 'GET'),
