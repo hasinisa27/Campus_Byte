@@ -304,15 +304,24 @@ exports.chatWithAssistant = async (req, res) => {
       clearTimeout(timeout);
     }
 
-    if (!apiResponse.ok) {
-      const status = apiResponse.status;
-      if (status === 400 || status === 401 || status === 403) {
-        return res.status(502).json({
-          success: false,
-          configured: true,
-          message: 'The AI provider rejected the request credentials or configuration. Please verify GEMINI_API_KEY and GEMINI_MODEL in backend/.env.'
-        });
-      }
+    
+if (!apiResponse.ok) {
+  const status = apiResponse.status;
+
+  console.error('Gemini API diagnostic:', {
+    status,
+    error: responseData?.error?.message,
+    errorStatus: responseData?.error?.status
+  });
+
+  if (status === 400 || status === 401 || status === 403) {
+    return res.status(502).json({
+      success: false,
+      configured: true,
+      message: 'The AI provider rejected the request credentials or configuration. Please verify GEMINI_API_KEY and GEMINI_MODEL in backend/.env.'
+    });
+  }
+
       if (status === 404) {
         return res.status(502).json({
           success: false,
