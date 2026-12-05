@@ -13,7 +13,6 @@ const { initSocket } = require('./sockets/socketManager');
 const authRoutes = require('./routes/authRoutes');
 const canteenRoutes = require('./routes/canteenRoutes');
 const orderRoutes = require('./routes/orderRoutes');
-const aiRoutes = require('./routes/aiRoutes');
 
 const app = express();
 const server = http.createServer(app);
