@@ -1,4 +1,4 @@
-# Environment secrets & service account credentials
+# Environment secrets
 .env
 .env.*
 !.env.example
@@ -8,9 +8,6 @@ backend/.env.*
 frontend/.env
 frontend/.env.*
 !frontend/.env.example
-*service-account*.json
-*service_account*.json
-gcp-key*.json
 
 # Dependencies & build outputs
 node_modules/
