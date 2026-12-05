@@ -177,11 +177,7 @@ export const Home = () => {
                 <ShoppingBag className="w-4 h-4 text-orange-600" />
                 <span>View Cart ({cartItems.length})</span>
               </Link>
-              <button
-                type="button"
-                onClick={() => window.dispatchEvent(new CustomEvent('open-canteen-ai'))}
-                className="inline-flex items-center space-x-2 px-6 py-3 rounded-xl bg-slate-900 hover:bg-slate-800 text-white font-semibold text-sm shadow-xs transition cursor-pointer"
-              >
+             
                 <Sparkles className="w-4 h-4 text-amber-400" />
                 <span>Ask AI Assistant</span>
               </button>
