@@ -1,6 +1,6 @@
 # CampusBite Production Deployment Guide (GitHub + Hosted MySQL + Render + Vercel)
 
-CampusBite uses **React (Vite) + Express + Socket.IO + MySQL (`mysql2`)**, **Razorpay Test Mode**, and **Google Vertex AI / Google Gemini** (`AI_PROVIDER=auto`, using Vertex AI on cloud hosts and `GEMINI_API_KEY` locally or as fallback).
+CampusBite uses **React (Vite) + Express + Socket.IO + MySQL (`mysql2`)** and **Razorpay Test Mode**.
 
 ---
 
@@ -57,19 +57,6 @@ To initialize tables, canteens, menus, and default admin accounts safely on the 
    - `JWT_EXPIRES_IN` = `24h`
    - `RAZORPAY_KEY_ID` = `<your rzp_test_... key ID>`
    - `RAZORPAY_KEY_SECRET` = `<your Razorpay test key secret>`
-   - **AI Canteen Assistant (Recommended for Render: Google Cloud Vertex AI)**:
-     Render's shared outbound IPs can trigger Google Gemini Developer API `400 FAILED_PRECONDITION (User location is not supported for the API use)`. Use Google Cloud Vertex AI on Render:
-     1. In Google Cloud Console, enable **Vertex AI API** (`aiplatform.googleapis.com`).
-     2. Create a Service Account with the **Vertex AI User** (`roles/aiplatform.user`) role and generate a JSON key (never commit it to Git).
-     3. Minify the JSON key to a single line (or base64-encode it) and set in Render:
-        - `AI_PROVIDER` = `auto` *(or `vertex` to require Vertex AI only)*
-        - `VERTEX_PROJECT_ID` = `<your-gcp-project-id>`
-        - `VERTEX_LOCATION` = `us-central1`
-        - `VERTEX_MODEL` = `gemini-2.5-flash`
-        - `GOOGLE_SERVICE_ACCOUNT_JSON` = `<minified single-line JSON or base64 JSON>`
-     4. Optional local fallback / dev key:
-        - `GEMINI_API_KEY` = `<your Gemini API key>`
-        - `GEMINI_MODEL` = `gemini-3.5-flash-lite`
 4. Deploy and verify `https://<your-render-service>.onrender.com/api/health` returns `{"status":"OK","database":"Connected"}`.
 
 ---
@@ -94,4 +81,3 @@ To initialize tables, canteens, menus, and default admin accounts safely on the 
 - Open live Vercel URL → confirm all 3 canteens (**Coffee Kuteera**, **Sip and Snack Cafe**, **Vidyarthi Khana**), locations, photos, and menus load from hosted MySQL.
 - Register/sign in as a student, add items to cart, and place a **Cash at Counter** and **Razorpay Test Mode** order (`success@razorpay` or test card `4111 1111 1111 1111`).
 - Open `/admin/login` (keep separate from student nav) and verify order acceptance and live Socket.IO status updates on `/orders` and `/receipt/:orderId`.
-- Open **Ask Canteen AI** and verify grounded responses from `/api/ai/chat`.
