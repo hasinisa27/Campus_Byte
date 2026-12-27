@@ -1,11 +1,23 @@
 const express = require('express');
 const router = express.Router();
-const aiController = require('../controllers/aiController');
+const authController = require('../controllers/authController');
+const { verifyToken, requireStudent, requireAdmin } = require('../middleware/auth');
 
-// GET /api/ai/status - Check whether AI provider credentials are configured
-router.get('/status', aiController.getAiStatus);
+// --- Student Authentication Routes ---
+// POST /api/auth/student/register
+router.post('/student/register', authController.registerStudent);
 
-// POST /api/ai/chat - Ask the AI Canteen Assistant grounded in MySQL canteen & menu data
-router.post('/chat', aiController.chatWithAssistant);
+// POST /api/auth/student/login
+router.post('/student/login', authController.loginStudent);
+
+// GET /api/auth/student/profile (Protected for Students)
+router.get('/student/profile', verifyToken, requireStudent, authController.getStudentProfile);
+
+// --- Separate Admin Authentication Routes ---
+// POST /api/auth/admin/login (Dedicated admin login)
+router.post('/admin/login', authController.loginAdmin);
+
+// GET /api/auth/admin/profile (Protected for Admins)
+router.get('/admin/profile', verifyToken, requireAdmin, authController.getAdminProfile);
 
 module.exports = router;
