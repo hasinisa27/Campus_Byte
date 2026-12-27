@@ -3,6 +3,7 @@ import { AuthProvider } from './context/AuthContext';
 import { CartProvider } from './context/CartContext';
 import { Navbar } from './components/Navbar';
 import { ProtectedRoute } from './components/ProtectedRoute';
+import { AiAssistant } from './components/AiAssistant';
 
 import { Home } from './pages/Home';
 import { Cart } from './pages/Cart';
@@ -20,6 +21,7 @@ const StudentLayout = ({ children }) => (
   <>
     <Navbar />
     {children}
+    <AiAssistant />
   </>
 );
 
